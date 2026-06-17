@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FTP/SFTP File Transfer Client</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <div id="toolbar">
+      <div class="toolbar-left">
+        <button id="btn-connect" class="btn btn-primary" title="Connect">
+          <span class="icon">🔌</span> Connect
+        </button>
+        <button id="btn-disconnect" class="btn btn-danger" disabled title="Disconnect">
+          <span class="icon">⛔</span> Disconnect
+        </button>
+        <span class="separator"></span>
+        <button id="btn-favorites" class="btn" title="Favorites">
+          <span class="icon">⭐</span> Favorites
+        </button>
+        <span class="separator"></span>
+        <button id="btn-upload" class="btn" disabled title="Upload selected files">
+          <span class="icon">⬆</span> Upload
+        </button>
+        <button id="btn-download" class="btn" disabled title="Download selected files">
+          <span class="icon">⬇</span> Download
+        </button>
+        <span class="separator"></span>
+        <button id="btn-compare" class="btn" disabled title="Compare directories">
+          <span class="icon">🔍</span> Compare
+        </button>
+        <button id="btn-sync" class="btn" disabled title="Sync directories">
+          <span class="icon">🔄</span> Sync
+        </button>
+      </div>
+      <div class="toolbar-right">
+        <span id="connection-status" class="status-disconnected">● Disconnected</span>
+      </div>
+    </div>
+
+    <div id="main-content">
+      <div id="file-panels">
+        <div class="panel" id="local-panel">
+          <div class="panel-header">
+            <span class="panel-title">📂 Local</span>
+            <div class="path-bar">
+              <button class="btn-icon" id="btn-local-up" title="Go up">⬆</button>
+              <button class="btn-icon" id="btn-local-home" title="Home">🏠</button>
+              <button class="btn-icon" id="btn-local-browse" title="Browse">📁</button>
+              <input type="text" id="local-path" class="path-input" readonly>
+              <button class="btn-icon" id="btn-local-refresh" title="Refresh">🔄</button>
+            </div>
+          </div>
+          <div class="file-list-header">
+            <span class="col-name">Name</span>
+            <span class="col-size">Size</span>
+            <span class="col-time">Modified</span>
+          </div>
+          <div class="file-list" id="local-file-list" data-side="local">
+          </div>
+        </div>
+
+        <div class="panel" id="remote-panel">
+          <div class="panel-header">
+            <span class="panel-title">🌐 Remote</span>
+            <div class="path-bar">
+              <button class="btn-icon" id="btn-remote-up" title="Go up">⬆</button>
+              <input type="text" id="remote-path" class="path-input" readonly>
+              <button class="btn-icon" id="btn-remote-refresh" title="Refresh">🔄</button>
+            </div>
+          </div>
+          <div class="file-list-header">
+            <span class="col-name">Name</span>
+            <span class="col-size">Size</span>
+            <span class="col-time">Modified</span>
+          </div>
+          <div class="file-list" id="remote-file-list" data-side="remote">
+          </div>
+        </div>
+      </div>
+
+      <div id="transfer-section">
+        <div class="section-header">
+          <span class="section-title">📋 Transfer Queue</span>
+          <div class="section-actions">
+            <label class="concurrency-label">Concurrency:
+              <input type="number" id="concurrency-input" min="1" max="10" value="3" class="concurrency-input">
+            </label>
+            <button id="btn-clear-completed" class="btn btn-sm">Clear Completed</button>
+          </div>
+        </div>
+        <div class="transfer-list-header">
+          <span class="col-direction">Dir</span>
+          <span class="col-source">Source</span>
+          <span class="col-target">Target</span>
+          <span class="col-progress">Progress</span>
+          <span class="col-speed">Speed</span>
+          <span class="col-eta">ETA</span>
+          <span class="col-status">Status</span>
+          <span class="col-actions">Actions</span>
+        </div>
+        <div id="transfer-list" class="transfer-list">
+        </div>
+      </div>
+
+      <div id="log-section">
+        <div class="section-header">
+          <span class="section-title">📝 Transfer Log</span>
+          <button id="btn-clear-log" class="btn btn-sm">Clear</button>
+        </div>
+        <div id="log-list" class="log-list">
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="connect-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2>Connect to Server</h2>
+        <button class="modal-close" id="btn-close-connect">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>Protocol</label>
+          <select id="conn-protocol">
+            <option value="ftp">FTP</option>
+            <option value="ftps">FTPS</option>
+            <option value="sftp" selected>SFTP</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <div class="form-group flex-grow">
+            <label>Host</label>
+            <input type="text" id="conn-host" placeholder="example.com">
+          </div>
+          <div class="form-group">
+            <label>Port</label>
+            <input type="number" id="conn-port" value="22">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Username</label>
+          <input type="text" id="conn-username" placeholder="username">
+        </div>
+        <div class="form-group">
+          <label>Password</label>
+          <input type="password" id="conn-password" placeholder="password">
+        </div>
+        <div class="form-group" id="private-key-group" style="display:none;">
+          <label>Private Key Path</label>
+          <input type="text" id="conn-private-key" placeholder="/path/to/private/key">
+        </div>
+        <div class="form-group" id="passphrase-group" style="display:none;">
+          <label>Key Passphrase</label>
+          <input type="password" id="conn-passphrase" placeholder="passphrase (optional)">
+        </div>
+        <div class="form-group">
+          <label>Save to Favorites</label>
+          <input type="text" id="conn-fav-name" placeholder="Favorite name (optional)">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="btn-cancel-connect">Cancel</button>
+        <button class="btn btn-primary" id="btn-do-connect">Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="favorites-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2>Favorites</h2>
+        <button class="modal-close" id="btn-close-favorites">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="favorites-list" class="favorites-list">
+          <div class="empty-state">No saved favorites yet</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="compare-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content modal-large">
+      <div class="modal-header">
+        <h2>Directory Comparison</h2>
+        <button class="modal-close" id="btn-close-compare">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="compare-result" class="compare-result">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="btn-close-compare-result">Close</button>
+        <button class="btn btn-primary" id="btn-do-sync">Sync All Differences</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

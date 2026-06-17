@@ -1,0 +1,17 @@
+{
+  "name": "ftp-sftp-client",
+  "version": "1.0.0",
+  "description": "FTP/SFTP File Transfer Desktop Client",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev"
+  },
+  "dependencies": {
+    "basic-ftp": "^5.0.5",
+    "ssh2": "^1.15.0"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0"
+  }
+}
