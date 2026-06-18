@@ -92,6 +92,55 @@ ipcMain.handle('list-local', async (event, localPath) => {
   }
 });
 
+ipcMain.handle('expand-folders', async (event, items) => {
+  try {
+    const allExpanded = [];
+    let totalFiles = 0;
+    let totalDirs = 0;
+
+    for (const item of items) {
+      if (item.isDir) {
+        const expanded = await expandFolderTransfer(item);
+        for (const t of expanded) {
+          allExpanded.push(t);
+          if (t.operation && t.operation.startsWith('mkdir')) {
+            totalDirs++;
+          } else {
+            totalFiles++;
+          }
+        }
+      } else {
+        allExpanded.push({
+          direction: item.direction,
+          sourcePath: item.sourcePath,
+          targetPath: item.targetPath,
+          connectionId: item.connectionId,
+          fileSize: item.fileSize,
+          isDir: false,
+          conflictAction: null
+        });
+        totalFiles++;
+      }
+    }
+
+    sendAppLog('info', `Folders expanded: ${totalDirs} directories, ${totalFiles} files ready to queue`);
+    return { success: true, data: allExpanded, dirCount: totalDirs, fileCount: totalFiles };
+  } catch (err) {
+    sendAppLog('error', `Failed to expand folders: ${err.message}`);
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('enqueue-expanded', async (event, expanded) => {
+  try {
+    const ids = transferEngine.addTasksBatch(expanded, connectionManager);
+    sendAppLog('info', `${ids.length} tasks enqueued`);
+    return { success: true, data: ids };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
 ipcMain.handle('check-target-exists', async (event, items) => {
   const conflicts = [];
   for (const item of items) {
@@ -99,14 +148,28 @@ ipcMain.handle('check-target-exists', async (event, items) => {
     try {
       if (item.direction === 'download') {
         await fs.promises.access(item.targetPath, fs.constants.F_OK);
-        conflicts.push(item);
+        const stat = await fs.promises.stat(item.targetPath);
+        if (stat.isFile()) conflicts.push(item);
       } else if (item.direction === 'upload' && item.connectionId) {
-        const conn = connectionManager.connections ? connectionManager.connections.get(item.connectionId) : null;
-        if (conn) {
+        const connType = connectionManager.getConnectionType(item.connectionId);
+        if (connType === 'sftp') {
           try {
-            await connectionManager.listDirectory(item.connectionId, path.posix.dirname(item.targetPath));
-            const dirFiles = await connectionManager.listDirectory(item.connectionId, path.posix.dirname(item.targetPath));
+            const { sftp } = connectionManager.getSftpClient(item.connectionId);
+            await new Promise((resolve, reject) => {
+              sftp.stat(item.targetPath, (err) => {
+                if (err) reject(err);
+                else resolve();
+              });
+            });
+            conflicts.push(item);
+          } catch {
+            // not existing
+          }
+        } else {
+          try {
+            const dir = path.posix.dirname(item.targetPath);
             const fileName = item.targetPath.split('/').pop();
+            const dirFiles = await connectionManager.listDirectory(item.connectionId, dir === '.' ? '/' : dir);
             if (dirFiles.some(f => f.name === fileName && !f.isDirectory)) {
               conflicts.push(item);
             }
@@ -165,31 +228,27 @@ ipcMain.handle('start-transfer', async (event, taskConfig) => {
 
 ipcMain.handle('start-batch-transfer', async (event, items) => {
   try {
-    const taskIds = [];
+    const all = [];
     let totalFiles = 0;
     let totalDirs = 0;
 
     for (const item of items) {
       if (item.isDir) {
         const expanded = await expandFolderTransfer(item);
-        for (const fileTask of expanded) {
-          const taskId = transferEngine.addTask(fileTask, connectionManager);
-          taskIds.push(taskId);
-          if (fileTask.operation && fileTask.operation.startsWith('mkdir')) {
-            totalDirs++;
-          } else {
-            totalFiles++;
-          }
+        for (const t of expanded) {
+          all.push(t);
+          if (t.operation && t.operation.startsWith('mkdir')) totalDirs++;
+          else totalFiles++;
         }
       } else {
-        const taskId = transferEngine.addTask(item, connectionManager);
-        taskIds.push(taskId);
+        all.push(item);
         totalFiles++;
       }
     }
 
+    const taskIds = transferEngine.addTasksBatch(all, connectionManager);
     sendAppLog('info', `Batch transfer started: ${totalDirs} directories, ${totalFiles} files queued`);
-    return { success: true, data: taskIds, count: totalFiles + totalDirs, fileCount: totalFiles, dirCount: totalDirs };
+    return { success: true, data: taskIds, count: all.length, fileCount: totalFiles, dirCount: totalDirs };
   } catch (err) {
     sendAppLog('error', `Batch transfer failed to start: ${err.message}`);
     return { success: false, error: err.message };
@@ -197,10 +256,12 @@ ipcMain.handle('start-batch-transfer', async (event, items) => {
 });
 
 async function expandFolderTransfer(item) {
-  const { direction, sourcePath, targetPath, connectionId, conflictAction } = item;
+  const { direction, sourcePath, targetPath, connectionId } = item;
   const results = [];
   const dirTasks = [];
   const fileTasks = [];
+
+  const rootName = sourcePath.split(/[\\/]/).filter(Boolean).pop();
 
   if (direction === 'upload') {
     dirTasks.push({
@@ -228,8 +289,7 @@ async function expandFolderTransfer(item) {
           targetPath: remoteTarget,
           connectionId,
           fileSize: 0,
-          isDir: true,
-          conflictAction
+          isDir: true
         });
       } else {
         const relPath = f.relativePath;
@@ -242,8 +302,7 @@ async function expandFolderTransfer(item) {
           targetPath: remoteTarget,
           connectionId,
           fileSize: f.size,
-          isDir: false,
-          conflictAction
+          isDir: false
         });
       }
     }
@@ -271,8 +330,7 @@ async function expandFolderTransfer(item) {
           targetPath: localTarget,
           connectionId,
           fileSize: 0,
-          isDir: true,
-          conflictAction
+          isDir: true
         });
       } else {
         const relPath = f.relativePath;
@@ -283,8 +341,7 @@ async function expandFolderTransfer(item) {
           targetPath: localTarget,
           connectionId,
           fileSize: f.size,
-          isDir: false,
-          conflictAction
+          isDir: false
         });
       }
     }
@@ -473,16 +530,18 @@ async function walkLocalDir(dirPath) {
       return;
     }
 
-    if (entries.length === 0) {
-      return;
-    }
-
     for (const entry of entries) {
       const fullPath = path.join(currentPath, entry.name);
       const relPath = relativePrefix ? path.join(relativePrefix, entry.name) : entry.name;
       try {
         const stat = await fs.promises.stat(fullPath);
         if (entry.isDirectory()) {
+          let subEntries = [];
+          try {
+            subEntries = await fs.promises.readdir(fullPath);
+          } catch {
+            subEntries = [];
+          }
           results.push({
             name: entry.name,
             path: fullPath,
@@ -490,7 +549,7 @@ async function walkLocalDir(dirPath) {
             isDirectory: true,
             size: 0,
             modifiedTime: stat.mtime.toISOString(),
-            isEmpty: false
+            isEmpty: subEntries.length === 0
           });
           await walk(fullPath, relPath);
         } else {

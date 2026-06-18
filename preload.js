@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('api', {
   renameRemote: (connectionId, oldPath, newPath) => ipcRenderer.invoke('rename-remote', connectionId, oldPath, newPath),
   startTransfer: (taskConfig) => ipcRenderer.invoke('start-transfer', taskConfig),
   startBatchTransfer: (items) => ipcRenderer.invoke('start-batch-transfer', items),
+  expandFolders: (items) => ipcRenderer.invoke('expand-folders', items),
+  enqueueExpanded: (expanded) => ipcRenderer.invoke('enqueue-expanded', expanded),
   pauseTransfer: (taskId) => ipcRenderer.invoke('pause-transfer', taskId),
   resumeTransfer: (taskId) => ipcRenderer.invoke('resume-transfer', taskId),
   cancelTransfer: (taskId) => ipcRenderer.invoke('cancel-transfer', taskId),

@@ -56,6 +56,47 @@ class TransferEngine extends EventEmitter {
     return id;
   }
 
+  addTasksBatch(taskConfigs, connectionManager) {
+    const ids = [];
+    for (const cfg of taskConfigs) {
+      const id = `task_${++this.taskIdCounter}`;
+      const task = {
+        id,
+        config: cfg,
+        status: 'queued',
+        progress: 0,
+        bytesTransferred: 0,
+        totalBytes: 0,
+        speed: 0,
+        eta: 0,
+        error: null,
+        startTime: null,
+        endTime: null,
+        lastProgressTime: null,
+        lastBytesTransferred: 0,
+        abortController: null,
+        retryCount: 0,
+        isResume: false,
+        conflictAction: cfg.conflictAction || null
+      };
+
+      this.tasks.set(id, task);
+      this.queue.push(id);
+      ids.push(id);
+
+      if (cfg.operation === 'mkdir-remote') {
+        this._log(id, 'info', `Task queued: create remote directory ${cfg.targetPath}`);
+      } else if (cfg.operation === 'mkdir-local') {
+        this._log(id, 'info', `Task queued: create local directory ${cfg.targetPath}`);
+      } else {
+        this._log(id, 'info', `Task queued: ${cfg.direction} ${cfg.sourcePath} -> ${cfg.targetPath}`);
+      }
+    }
+
+    this._processQueue(connectionManager);
+    return ids;
+  }
+
   setMaxConcurrency(max) {
     this.maxConcurrency = max;
   }
@@ -105,12 +146,15 @@ class TransferEngine extends EventEmitter {
     task.retryCount++;
 
     const op = task.config.operation || task.config.direction;
+
     if (op === 'upload' || op === 'download') {
       task.isResume = this._checkResumePossible(task);
+
       if (task.isResume) {
         this._log(taskId, 'info', `Task retry #${task.retryCount} (resume from ${formatSize(task.bytesTransferred)})`);
       } else {
         task.bytesTransferred = 0;
+        this._cleanupPartialTarget(task);
         this._log(taskId, 'info', `Task retry #${task.retryCount} (restart from beginning)`);
       }
     } else {
@@ -122,9 +166,39 @@ class TransferEngine extends EventEmitter {
     this._processQueue(connectionManager);
   }
 
+  _cleanupPartialTarget(task) {
+    const { direction, targetPath } = task.config;
+    try {
+      if (direction === 'download') {
+        if (fs.existsSync(targetPath)) {
+          const stat = fs.statSync(targetPath);
+          if (!stat.isDirectory()) {
+            fs.unlinkSync(targetPath);
+            this._log(task.id, 'info', `Cleaned up partial file for restart: ${targetPath}`);
+          }
+        }
+      }
+    } catch (e) {
+      this._log(task.id, 'warn', `Could not clean up partial file: ${e.message}`);
+    }
+  }
+
   _checkResumePossible(task) {
-    if (task.bytesTransferred > 0 && task.totalBytes > 0 && task.bytesTransferred < task.totalBytes) {
-      return true;
+    if (task.bytesTransferred <= 0 || task.totalBytes <= 0) return false;
+    if (task.bytesTransferred >= task.totalBytes) return false;
+
+    const { direction, targetPath } = task.config;
+    try {
+      if (direction === 'download') {
+        if (!fs.existsSync(targetPath)) return false;
+        const stat = fs.statSync(targetPath);
+        if (stat.size !== task.bytesTransferred) return false;
+        return true;
+      } else if (direction === 'upload') {
+        return true;
+      }
+    } catch {
+      return false;
     }
     return false;
   }
@@ -132,7 +206,6 @@ class TransferEngine extends EventEmitter {
   clearCompleted() {
     for (const [id, task] of this.tasks) {
       if (task.status === 'completed' || task.status === 'cancelled') {
-        this._archiveTask(task);
         this.tasks.delete(id);
       }
     }
@@ -144,6 +217,9 @@ class TransferEngine extends EventEmitter {
 
   getHistoryFiltered(filter) {
     if (!filter || filter === 'all') return this.history;
+    if (filter === 'retried') {
+      return this.history.filter(h => h.retryCount && h.retryCount > 0);
+    }
     return this.history.filter(h => h.status === filter);
   }
 
@@ -160,7 +236,7 @@ class TransferEngine extends EventEmitter {
   }
 
   _archiveTask(task) {
-    this.history.push({
+    this.history.unshift({
       id: task.id,
       config: { ...task.config },
       status: task.status,
@@ -177,7 +253,7 @@ class TransferEngine extends EventEmitter {
     });
 
     if (this.history.length > 5000) {
-      this.history = this.history.slice(-3000);
+      this.history = this.history.slice(0, 3000);
     }
   }
 
@@ -237,6 +313,7 @@ class TransferEngine extends EventEmitter {
         if (task.isResume && task.bytesTransferred >= task.totalBytes) {
           task.isResume = false;
           task.bytesTransferred = 0;
+          this._cleanupPartialTarget(task);
         }
 
         if (conflictAction === 'skip') {
@@ -244,6 +321,8 @@ class TransferEngine extends EventEmitter {
           task.status = 'completed';
           task.progress = 100;
           task.bytesTransferred = task.totalBytes;
+          task.endTime = Date.now();
+          this._archiveTask(task);
           this.emit('task-complete', this._getTaskInfo(task.id));
           this.emit('progress', this._getTaskInfo(task.id));
           this.activeCount--;
@@ -251,10 +330,13 @@ class TransferEngine extends EventEmitter {
           return;
         }
 
-        const actualTarget = conflictAction === 'rename' ? this._generateRenamePath(targetPath) : targetPath;
-        if (conflictAction === 'rename' && actualTarget !== targetPath) {
-          task.config.targetPath = actualTarget;
-          this._log(task.id, 'info', `Renamed target to avoid conflict: ${actualTarget}`);
+        let actualTarget = targetPath;
+        if (conflictAction === 'rename') {
+          actualTarget = await this._generateRenamePathRemote(targetPath, connectionManager, connectionId);
+          if (actualTarget !== targetPath) {
+            task.config.targetPath = actualTarget;
+            this._log(task.id, 'info', `Renamed target to avoid conflict: ${actualTarget}`);
+          }
         }
 
         this._log(task.id, 'info', `Step 2/3: ensuring target directory exists`);
@@ -271,6 +353,8 @@ class TransferEngine extends EventEmitter {
           task.status = 'completed';
           task.progress = 100;
           task.bytesTransferred = task.totalBytes;
+          task.endTime = Date.now();
+          this._archiveTask(task);
           this.emit('task-complete', this._getTaskInfo(task.id));
           this.emit('progress', this._getTaskInfo(task.id));
           this.activeCount--;
@@ -278,10 +362,13 @@ class TransferEngine extends EventEmitter {
           return;
         }
 
-        const actualTarget = conflictAction === 'rename' ? this._generateRenamePath(targetPath) : targetPath;
-        if (conflictAction === 'rename' && actualTarget !== targetPath) {
-          task.config.targetPath = actualTarget;
-          this._log(task.id, 'info', `Renamed target to avoid conflict: ${actualTarget}`);
+        let actualTarget = targetPath;
+        if (conflictAction === 'rename') {
+          actualTarget = await this._generateRenamePathLocal(targetPath);
+          if (actualTarget !== targetPath) {
+            task.config.targetPath = actualTarget;
+            this._log(task.id, 'info', `Renamed target to avoid conflict: ${actualTarget}`);
+          }
         }
 
         this._log(task.id, 'info', `Step 2/3: ensuring local directory exists`);
@@ -305,6 +392,8 @@ class TransferEngine extends EventEmitter {
       } else {
         this._log(task.id, 'info', `Transfer complete: ${sourcePath} -> ${task.config.targetPath} (${formatSize(task.totalBytes)}, ${duration}s)`);
       }
+
+      this._archiveTask(task);
       this.emit('task-complete', this._getTaskInfo(task.id));
       this.emit('progress', this._getTaskInfo(task.id));
     } catch (err) {
@@ -314,6 +403,7 @@ class TransferEngine extends EventEmitter {
       task.endTime = Date.now();
       const opName = task.config.operation || task.config.direction;
       this._log(task.id, 'error', `${opName} failed: ${err.message}`);
+      this._archiveTask(task);
       this.emit('task-error', this._getTaskInfo(task.id));
       this.emit('progress', this._getTaskInfo(task.id));
     } finally {
@@ -322,12 +412,62 @@ class TransferEngine extends EventEmitter {
     }
   }
 
-  _generateRenamePath(filePath) {
-    const dir = filePath.includes('/') ? filePath.substring(0, filePath.lastIndexOf('/')) : path.dirname(filePath);
+  async _generateRenamePathLocal(filePath) {
+    const dir = path.dirname(filePath);
     const ext = path.extname(filePath);
     const base = path.basename(filePath, ext);
-    const sep = filePath.includes('/') ? '/' : path.sep;
-    return dir + sep + base + ' (1)' + ext;
+    let i = 1;
+    let candidate;
+    do {
+      candidate = path.join(dir, `${base} (${i})${ext}`);
+      i++;
+      try {
+        await fs.promises.access(candidate, fs.constants.F_OK);
+      } catch {
+        return candidate;
+      }
+    } while (true);
+  }
+
+  async _generateRenamePathRemote(ftpPath, connectionManager, connectionId) {
+    const connType = connectionManager.getConnectionType(connectionId);
+    const sep = ftpPath.includes('/') ? '/' : path.sep;
+    const lastSep = ftpPath.lastIndexOf(sep);
+    const dir = lastSep <= 0 ? '/' : ftpPath.substring(0, lastSep);
+    const fileName = lastSep < 0 ? ftpPath : ftpPath.substring(lastSep + 1);
+    const dotIdx = fileName.lastIndexOf('.');
+    const base = dotIdx > 0 ? fileName.substring(0, dotIdx) : fileName;
+    const ext = dotIdx > 0 ? fileName.substring(dotIdx) : '';
+
+    let i = 1;
+    let candidate;
+    do {
+      candidate = dir === '/' ? `/${base} (${i})${ext}` : `${dir}${sep}${base} (${i})${ext}`;
+      i++;
+    } while (await this._remoteFileExists(candidate, connectionManager, connectionId, connType));
+
+    return candidate;
+  }
+
+  async _remoteFileExists(remotePath, connectionManager, connectionId, connType) {
+    try {
+      if (connType === 'sftp') {
+        const { sftp } = connectionManager.getSftpClient(connectionId);
+        return await new Promise((resolve) => {
+          sftp.stat(remotePath, (err) => {
+            resolve(!err);
+          });
+        });
+      } else {
+        const client = connectionManager.getFtpClient(connectionId);
+        const dir = this._ftpDirname(remotePath);
+        const name = remotePath.split('/').pop();
+        const list = await client.list(dir || '/');
+        return list.some(f => f.name === name && !f.isDirectory);
+      }
+    } catch {
+      return false;
+    }
   }
 
   async _mkdirRemote(task, connectionManager) {
@@ -386,25 +526,14 @@ class TransferEngine extends EventEmitter {
 
         readStream.pipe(progressStream);
 
-        if (task.isResume && connType === 'ftp') {
-          client.uploadFrom(progressStream, targetPath)
-            .then(() => {
-              task.bytesTransferred = task.totalBytes;
-              task.progress = 100;
-              this._updateProgress(task);
-              resolve();
-            })
-            .catch(reject);
-        } else {
-          client.uploadFrom(progressStream, targetPath)
-            .then(() => {
-              task.bytesTransferred = task.totalBytes;
-              task.progress = 100;
-              this._updateProgress(task);
-              resolve();
-            })
-            .catch(reject);
-        }
+        client.uploadFrom(progressStream, targetPath)
+          .then(() => {
+            task.bytesTransferred = task.totalBytes;
+            task.progress = 100;
+            this._updateProgress(task);
+            resolve();
+          })
+          .catch(reject);
       });
     } else if (connType === 'sftp') {
       const { sftp } = connectionManager.getSftpClient(connectionId);
@@ -467,15 +596,21 @@ class TransferEngine extends EventEmitter {
 
         progressStream.pipe(writeStream);
 
-        client.downloadTo(progressStream, sourcePath)
-          .catch(reject);
+        if (task.isResume && task.bytesTransferred > 0) {
+          client.downloadTo(progressStream, sourcePath, task.bytesTransferred)
+            .catch(reject);
+        } else {
+          client.downloadTo(progressStream, sourcePath)
+            .catch(reject);
+        }
       });
     } else if (connType === 'sftp') {
       const { sftp } = connectionManager.getSftpClient(connectionId);
       task.totalBytes = fileSize || 0;
 
       await new Promise((resolve, reject) => {
-        const readOpts = {};
+        const startOffset = task.isResume ? task.bytesTransferred : 0;
+        const readOpts = startOffset > 0 ? { start: startOffset } : {};
         const readStream = sftp.createReadStream(sourcePath, readOpts);
         const writeOpts = task.isResume ? { flags: 'a' } : {};
         const writeStream = fs.createWriteStream(targetPath, writeOpts);

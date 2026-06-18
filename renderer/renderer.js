@@ -11,11 +11,13 @@
     localSelected: new Set(),
     remoteSelected: new Set(),
     transfers: new Map(),
+    pendingTaskCount: 0,
     logs: [],
     dragData: null,
     comparing: false,
     diffMarkers: { local: new Map(), remote: new Map() },
     pendingConflicts: [],
+    pendingConflictQueued: new Set(),
     conflictBatchAction: null,
     historyFilter: 'all'
   };
@@ -468,7 +470,7 @@
     }
 
     if (items.length > 0) {
-      await startBatchWithConflictCheck(items);
+      await startTransferWithExpandAndConflict(items);
     }
   }
 
@@ -493,65 +495,142 @@
     }
 
     if (items.length > 0) {
-      await startBatchWithConflictCheck(items);
+      await startTransferWithExpandAndConflict(items);
     }
   }
 
-  async function startBatchWithConflictCheck(items) {
-    const fileItems = items.filter(i => !i.isDir);
-    const dirItems = items.filter(i => i.isDir);
+  function addPreflightTasks(expandedItems) {
+    const tempIdToTask = new Map();
+    for (const t of expandedItems) {
+      state.pendingTaskCount++;
+      const tempId = `pre_${Date.now()}_${state.pendingTaskCount}`;
+      const isMkdir = t.operation && (t.operation === 'mkdir-remote' || t.operation === 'mkdir-local');
+      const dirIcon = isMkdir ? '📁' : (t.direction === 'upload' ? '⬆' : '⬇');
+      const opName = isMkdir ? (t.operation === 'mkdir-remote' ? 'mkdir-remote' : 'mkdir-local') : null;
 
-    if (fileItems.length === 0) {
-      await api.startBatchTransfer(items);
+      const fakeTask = {
+        id: tempId,
+        tempId,
+        config: {
+          direction: t.direction,
+          sourcePath: t.sourcePath,
+          targetPath: t.targetPath,
+          operation: opName
+        },
+        operation: opName,
+        status: 'queued',
+        progress: 0,
+        bytesTransferred: 0,
+        totalBytes: t.fileSize || 0,
+        speed: 0,
+        eta: 0,
+        error: null,
+        retryCount: 0,
+        isResume: false,
+        conflictAction: null
+      };
+      state.transfers.set(tempId, fakeTask);
+      tempIdToTask.set(t.__idx || tempId, tempId);
+    }
+    renderTransfers();
+    return tempIdToTask;
+  }
+
+  function replaceTempIdWithReal(tempId, realId) {
+    const task = state.transfers.get(tempId);
+    if (!task) return;
+    state.transfers.delete(tempId);
+    task.id = realId;
+    state.transfers.set(realId, task);
+    renderTransfers();
+  }
+
+  async function startTransferWithExpandAndConflict(items) {
+    const expandRes = await api.expandFolders(items);
+    if (!expandRes.success) {
+      alert('Failed to expand folders: ' + expandRes.error);
       return;
     }
 
-    const conflictResult = await api.checkTargetExists(fileItems);
-    if (!conflictResult.success) {
-      await api.startBatchTransfer(items);
-      return;
-    }
+    const expanded = expandRes.data;
 
-    const conflicts = conflictResult.data;
-    if (conflicts.length === 0) {
-      await api.startBatchTransfer(items);
-      return;
-    }
+    expanded.forEach((t, idx) => t.__idx = idx);
+
+    const preflightMap = addPreflightTasks(expanded);
+
+    state.conflictBatchAction = null;
+    state.pendingConflictQueued.clear();
+
+    const conflictRes = await api.checkTargetExists(expanded);
+    const conflicts = conflictRes.success ? conflictRes.data : [];
 
     const conflictTargets = new Set(conflicts.map(c => c.targetPath));
-    const nonConflictItems = items.filter(i => i.isDir || !conflictTargets.has(i.targetPath));
 
-    state.pendingConflicts = conflicts.map(c => {
-      const original = items.find(i => i.targetPath === c.targetPath && !i.isDir);
-      return original || c;
+    const nonConflictTasks = expanded.filter(t => {
+      if (t.isDir || t.operation) return true;
+      return !conflictTargets.has(t.targetPath);
     });
-    state.conflictBatchAction = null;
 
-    if (nonConflictItems.length > 0) {
-      await api.startBatchTransfer(nonConflictItems);
+    if (nonConflictTasks.length > 0) {
+      const enqRes = await api.enqueueExpanded(nonConflictTasks);
+      if (enqRes.success) {
+        nonConflictTasks.forEach((t, i) => {
+          const tempId = preflightMap.get(t.__idx);
+          const realId = enqRes.data[i];
+          if (tempId && realId) replaceTempIdWithReal(tempId, realId);
+        });
+      }
     }
 
-    showNextConflict();
+    if (conflicts.length === 0) return;
+
+    const conflictIndexed = [];
+    for (const c of conflicts) {
+      const match = expanded.findIndex(t => !t.isDir && !t.operation && t.targetPath === c.targetPath);
+      if (match >= 0) {
+        conflictIndexed.push({ expandedIdx: match, task: expanded[match] });
+      }
+    }
+    state.pendingConflicts = conflictIndexed;
+
+    setTimeout(() => showNextConflict(preflightMap, expanded), 150);
   }
 
-  function showNextConflict() {
+  function showNextConflict(preflightMap, expanded) {
     if (state.pendingConflicts.length === 0) {
       return;
     }
 
     if (state.conflictBatchAction) {
-      const item = state.pendingConflicts.shift();
-      item.conflictAction = state.conflictBatchAction;
-      api.startBatchTransfer([item]);
-      showNextConflict();
+      (async () => {
+        const batch = [];
+        const batchIndices = [];
+        while (state.pendingConflicts.length > 0) {
+          const { expandedIdx, task } = state.pendingConflicts.shift();
+          const t = { ...task, conflictAction: state.conflictBatchAction };
+          batch.push(t);
+          batchIndices.push(expandedIdx);
+        }
+        if (batch.length > 0) {
+          const enqRes = await api.enqueueExpanded(batch);
+          if (enqRes.success) {
+            batchIndices.forEach((idx, i) => {
+              const tempId = preflightMap.get(idx);
+              const realId = enqRes.data[i];
+              if (tempId && realId) replaceTempIdWithReal(tempId, realId);
+            });
+          }
+        }
+      })();
       return;
     }
 
-    const item = state.pendingConflicts[0];
-    const fileName = item.targetPath.split(/[\\/]/).pop();
+    const first = state.pendingConflicts[0];
+    const fileName = first.task.targetPath.split(/[\\/]/).pop() || first.task.targetPath;
     $('#conflict-file-name').textContent = fileName;
     $('#conflict-apply-all').checked = false;
     showModal('conflict-modal');
+    state._currentPreflight = { map: preflightMap, expanded };
   }
 
   function resolveConflict(action, applyAll) {
@@ -561,18 +640,41 @@
       state.conflictBatchAction = action;
     }
 
-    const item = state.pendingConflicts.shift();
-    item.conflictAction = action;
+    const { map: preflightMap, expanded } = state._currentPreflight || {};
+    if (!preflightMap) return;
 
-    if (action !== 'skip') {
-      api.startBatchTransfer([item]);
-    }
+    (async () => {
+      const toQueue = [];
+      const toQueueIdx = [];
 
-    hideModal('conflict-modal');
+      while (state.pendingConflicts.length > 0) {
+        const { expandedIdx, task } = state.pendingConflicts.shift();
+        const t = { ...task, conflictAction: action };
+        toQueue.push(t);
+        toQueueIdx.push(expandedIdx);
+        if (!applyAll) break;
+      }
 
-    if (state.pendingConflicts.length > 0) {
-      setTimeout(() => showNextConflict(), 150);
-    }
+      const queueNow = applyAll ? toQueue : [toQueue[0]];
+      const queueIdxNow = applyAll ? toQueueIdx : [toQueueIdx[0]];
+
+      if (queueNow.length > 0) {
+        const enqRes = await api.enqueueExpanded(queueNow);
+        if (enqRes.success) {
+          queueIdxNow.forEach((idx, i) => {
+            const tempId = preflightMap.get(idx);
+            const realId = enqRes.data[i];
+            if (tempId && realId) replaceTempIdWithReal(tempId, realId);
+          });
+        }
+      }
+
+      hideModal('conflict-modal');
+
+      if (state.pendingConflicts.length > 0) {
+        setTimeout(() => showNextConflict(preflightMap, expanded), 150);
+      }
+    })();
   }
 
   async function loadHistory() {
@@ -793,7 +895,7 @@
     }
 
     if (items.length > 0) {
-      await api.startBatchTransfer(items);
+      await startTransferWithExpandAndConflict(items);
     }
   }
 
@@ -910,7 +1012,8 @@
 
       let dirIcon, sourceShort, targetShort, progressText, speedText, etaText;
 
-      if (t.operation === 'mkdir-remote' || t.operation === 'mkdir-local') {
+      if (t.operation === 'mkdir-remote' || t.operation === 'mkdir-local' ||
+          (t.config && (t.config.operation === 'mkdir-remote' || t.config.operation === 'mkdir-local'))) {
         dirIcon = '📁';
         sourceShort = '[Create Dir]';
         targetShort = t.config.targetPath.split(/[\\/]/).pop() || t.config.targetPath;
@@ -927,13 +1030,17 @@
       }
 
       const progress = Math.round(t.progress || 0);
-      const isDirTask = t.operation && t.operation.startsWith('mkdir');
+      const isDirTask = (t.operation && t.operation.startsWith('mkdir')) ||
+                        (t.config && t.config.operation && t.config.operation.startsWith('mkdir'));
 
       const resumeBadge = t.isResume ? '<span class="resume-badge">RESUME</span>' : '';
       const retryBadge = (t.retryCount && t.retryCount > 0) ? `<span class="retry-badge">R${t.retryCount}</span>` : '';
 
       let actions = '';
-      if (t.status === 'transferring') {
+      const isReal = !(t.id && t.id.toString().startsWith('pre_'));
+      if (!isReal) {
+        actions = '';
+      } else if (t.status === 'transferring') {
         actions = `<button class="btn-icon" data-action="pause" data-id="${t.id}" title="Pause">⏸</button>
                    <button class="btn-icon" data-action="cancel" data-id="${t.id}" title="Cancel">✕</button>`;
       } else if (t.status === 'paused') {
