@@ -14,7 +14,10 @@
     logs: [],
     dragData: null,
     comparing: false,
-    diffMarkers: { local: new Map(), remote: new Map() }
+    diffMarkers: { local: new Map(), remote: new Map() },
+    pendingConflicts: [],
+    conflictBatchAction: null,
+    historyFilter: 'all'
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -55,6 +58,30 @@
     $('#btn-clear-log').addEventListener('click', () => {
       state.logs = [];
       renderLog();
+    });
+
+    $('#btn-close-history').addEventListener('click', () => hideModal('history-modal'));
+    $('#btn-export-history').addEventListener('click', exportHistory);
+
+    $$('.history-filter').forEach(btn => {
+      btn.addEventListener('click', () => {
+        $$('.history-filter').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.historyFilter = btn.dataset.filter;
+        loadHistory();
+      });
+    });
+
+    $('#btn-close-conflict').addEventListener('click', () => {
+      resolveConflict('skip', false);
+    });
+
+    $$('.conflict-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const action = btn.dataset.action;
+        const applyAll = $('#conflict-apply-all').checked;
+        resolveConflict(action, applyAll);
+      });
     });
 
     $('#conn-protocol').addEventListener('change', (e) => {
@@ -118,6 +145,14 @@
         }
       }
       renderTransfers();
+    });
+
+    $('#btn-show-history').addEventListener('click', () => {
+      state.historyFilter = 'all';
+      $$('.history-filter').forEach(b => b.classList.remove('active'));
+      $$('.history-filter')[0].classList.add('active');
+      loadHistory();
+      showModal('history-modal');
     });
   }
 
@@ -433,7 +468,7 @@
     }
 
     if (items.length > 0) {
-      await api.startBatchTransfer(items);
+      await startBatchWithConflictCheck(items);
     }
   }
 
@@ -458,7 +493,148 @@
     }
 
     if (items.length > 0) {
+      await startBatchWithConflictCheck(items);
+    }
+  }
+
+  async function startBatchWithConflictCheck(items) {
+    const fileItems = items.filter(i => !i.isDir);
+    const dirItems = items.filter(i => i.isDir);
+
+    if (fileItems.length === 0) {
       await api.startBatchTransfer(items);
+      return;
+    }
+
+    const conflictResult = await api.checkTargetExists(fileItems);
+    if (!conflictResult.success) {
+      await api.startBatchTransfer(items);
+      return;
+    }
+
+    const conflicts = conflictResult.data;
+    if (conflicts.length === 0) {
+      await api.startBatchTransfer(items);
+      return;
+    }
+
+    const conflictTargets = new Set(conflicts.map(c => c.targetPath));
+    const nonConflictItems = items.filter(i => i.isDir || !conflictTargets.has(i.targetPath));
+
+    state.pendingConflicts = conflicts.map(c => {
+      const original = items.find(i => i.targetPath === c.targetPath && !i.isDir);
+      return original || c;
+    });
+    state.conflictBatchAction = null;
+
+    if (nonConflictItems.length > 0) {
+      await api.startBatchTransfer(nonConflictItems);
+    }
+
+    showNextConflict();
+  }
+
+  function showNextConflict() {
+    if (state.pendingConflicts.length === 0) {
+      return;
+    }
+
+    if (state.conflictBatchAction) {
+      const item = state.pendingConflicts.shift();
+      item.conflictAction = state.conflictBatchAction;
+      api.startBatchTransfer([item]);
+      showNextConflict();
+      return;
+    }
+
+    const item = state.pendingConflicts[0];
+    const fileName = item.targetPath.split(/[\\/]/).pop();
+    $('#conflict-file-name').textContent = fileName;
+    $('#conflict-apply-all').checked = false;
+    showModal('conflict-modal');
+  }
+
+  function resolveConflict(action, applyAll) {
+    if (state.pendingConflicts.length === 0) return;
+
+    if (applyAll) {
+      state.conflictBatchAction = action;
+    }
+
+    const item = state.pendingConflicts.shift();
+    item.conflictAction = action;
+
+    if (action !== 'skip') {
+      api.startBatchTransfer([item]);
+    }
+
+    hideModal('conflict-modal');
+
+    if (state.pendingConflicts.length > 0) {
+      setTimeout(() => showNextConflict(), 150);
+    }
+  }
+
+  async function loadHistory() {
+    const history = await api.getTransferHistory(state.historyFilter);
+    renderHistory(history);
+  }
+
+  function renderHistory(history) {
+    const container = $('#history-list');
+    if (!history || history.length === 0) {
+      container.innerHTML = '<div class="empty-state">No transfer history yet</div>';
+      return;
+    }
+
+    container.innerHTML = history.map(h => {
+      let dirIcon;
+      if (h.config.operation === 'mkdir-remote' || h.config.operation === 'mkdir-local') {
+        dirIcon = '📁';
+      } else {
+        dirIcon = h.config.direction === 'upload' ? '⬆' : '⬇';
+      }
+
+      const sourceShort = h.config.sourcePath.split(/[\\/]/).pop() || h.config.sourcePath;
+      const targetShort = h.config.targetPath.split(/[\\/]/).pop() || h.config.targetPath;
+
+      let statusLabel = h.status;
+      let statusBadge = `status-${h.status}`;
+      if (h.retryCount && h.retryCount > 0 && h.status === 'completed') {
+        statusLabel = 'retried';
+        statusBadge = 'status-completed';
+      }
+
+      const resumeLabel = h.isResume ? '<span class="resume-badge">RESUME</span>' : '';
+      const retryLabel = (h.retryCount && h.retryCount > 0) ? `<span class="retry-badge">R${h.retryCount}</span>` : '';
+
+      let duration = '';
+      if (h.startTime && h.endTime) {
+        const secs = (h.endTime - h.startTime) / 1000;
+        if (secs < 60) duration = secs.toFixed(1) + 's';
+        else if (secs < 3600) duration = Math.round(secs / 60) + 'm ' + Math.round(secs % 60) + 's';
+        else duration = Math.round(secs / 3600) + 'h ' + Math.round((secs % 3600) / 60) + 'm';
+      }
+
+      const sizeText = h.totalBytes ? formatSize(h.totalBytes) : (h.config.operation ? '-' : '');
+      const errorText = h.error || '';
+
+      return `<div class="history-item">
+        <span class="hcol-dir">${dirIcon}</span>
+        <span class="hcol-source" title="${escapeAttr(h.config.sourcePath)}">${escapeHtml(sourceShort)}</span>
+        <span class="hcol-target" title="${escapeAttr(h.config.targetPath)}">${escapeHtml(targetShort)}</span>
+        <span class="hcol-status"><span class="status-badge ${statusBadge}">${statusLabel}</span>${resumeLabel}${retryLabel}</span>
+        <span class="hcol-size">${sizeText}</span>
+        <span class="hcol-duration">${duration}</span>
+        <span class="hcol-error" title="${escapeAttr(errorText)}">${escapeHtml(errorText)}</span>
+      </div>`;
+    }).join('');
+  }
+
+  async function exportHistory() {
+    const result = await api.exportHistory();
+    if (result.success) {
+      alert('History exported to: ' + result.path);
     }
   }
 
@@ -734,14 +910,7 @@
 
       let dirIcon, sourceShort, targetShort, progressText, speedText, etaText;
 
-      if (t.operation === 'mkdir-remote') {
-        dirIcon = '📁';
-        sourceShort = '[Create Dir]';
-        targetShort = t.config.targetPath.split('/').pop() || t.config.targetPath;
-        progressText = t.status === 'queued' ? '...' : 'OK';
-        speedText = '';
-        etaText = '';
-      } else if (t.operation === 'mkdir-local') {
+      if (t.operation === 'mkdir-remote' || t.operation === 'mkdir-local') {
         dirIcon = '📁';
         sourceShort = '[Create Dir]';
         targetShort = t.config.targetPath.split(/[\\/]/).pop() || t.config.targetPath;
@@ -758,7 +927,10 @@
       }
 
       const progress = Math.round(t.progress || 0);
-      const showProgressBar = !t.operation || !t.operation.startsWith('mkdir');
+      const isDirTask = t.operation && t.operation.startsWith('mkdir');
+
+      const resumeBadge = t.isResume ? '<span class="resume-badge">RESUME</span>' : '';
+      const retryBadge = (t.retryCount && t.retryCount > 0) ? `<span class="retry-badge">R${t.retryCount}</span>` : '';
 
       let actions = '';
       if (t.status === 'transferring') {
@@ -774,7 +946,7 @@
         actions = `<button class="btn-icon" data-action="cancel" data-id="${t.id}" title="Cancel">✕</button>`;
       }
 
-      const progressBarHtml = showProgressBar
+      const progressBarHtml = !isDirTask
         ? `<div class="progress-bar">
             <div class="progress-fill ${progressClass}" style="width:${progress}%"></div>
             <span class="progress-text">${progressText}</span>
@@ -791,7 +963,7 @@
         <span class="col-progress">${progressBarHtml}</span>
         <span class="col-speed">${speedText}</span>
         <span class="col-eta">${etaText}</span>
-        <span class="col-status"><span class="status-badge status-${t.status}">${t.status}</span></span>
+        <span class="col-status"><span class="status-badge status-${t.status}">${t.status}</span>${resumeBadge}${retryBadge}</span>
         <span class="col-actions"><div class="transfer-actions">${actions}</div></span>
       </div>`;
     }).join('');

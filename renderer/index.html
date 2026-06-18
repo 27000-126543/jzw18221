@@ -89,6 +89,7 @@
               <input type="number" id="concurrency-input" min="1" max="10" value="3" class="concurrency-input">
             </label>
             <button id="btn-clear-completed" class="btn btn-sm">Clear Completed</button>
+            <button id="btn-show-history" class="btn btn-sm">📜 History</button>
           </div>
         </div>
         <div class="transfer-list-header">
@@ -180,6 +181,65 @@
       <div class="modal-body">
         <div id="favorites-list" class="favorites-list">
           <div class="empty-state">No saved favorites yet</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="history-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content modal-large">
+      <div class="modal-header">
+        <h2>📜 Transfer History</h2>
+        <button class="modal-close" id="btn-close-history">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="history-toolbar">
+          <div class="history-filters">
+            <button class="btn btn-sm history-filter active" data-filter="all">All</button>
+            <button class="btn btn-sm history-filter" data-filter="completed">✅ Success</button>
+            <button class="btn btn-sm history-filter" data-filter="failed">❌ Failed</button>
+            <button class="btn btn-sm history-filter" data-filter="cancelled">🚫 Cancelled</button>
+            <button class="btn btn-sm history-filter" data-filter="retried">🔁 Retried</button>
+          </div>
+          <button class="btn btn-sm" id="btn-export-history">📤 Export Log</button>
+        </div>
+        <div class="history-list-header">
+          <span class="hcol-dir">Dir</span>
+          <span class="hcol-source">Source</span>
+          <span class="hcol-target">Target</span>
+          <span class="hcol-status">Status</span>
+          <span class="hcol-size">Size</span>
+          <span class="hcol-duration">Duration</span>
+          <span class="hcol-error">Error</span>
+        </div>
+        <div id="history-list" class="history-list">
+          <div class="empty-state">No transfer history yet</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="conflict-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content modal-small">
+      <div class="modal-header">
+        <h2>⚠️ File Conflict</h2>
+        <button class="modal-close" id="btn-close-conflict">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="conflict-message">The following file already exists at the target location:</p>
+        <p class="conflict-file" id="conflict-file-name"></p>
+        <div class="conflict-options">
+          <button class="btn btn-primary conflict-btn" data-action="overwrite">Overwrite</button>
+          <button class="btn conflict-btn" data-action="skip">Skip</button>
+          <button class="btn conflict-btn" data-action="rename">Rename</button>
+        </div>
+        <div class="conflict-batch">
+          <label class="checkbox-label">
+            <input type="checkbox" id="conflict-apply-all">
+            Apply to all remaining conflicts
+          </label>
         </div>
       </div>
     </div>

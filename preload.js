@@ -22,6 +22,9 @@ contextBridge.exposeInMainWorld('api', {
   favoritesSave: (favorite) => ipcRenderer.invoke('favorites-save', favorite),
   favoritesDelete: (id) => ipcRenderer.invoke('favorites-delete', id),
   getHomeDir: () => ipcRenderer.invoke('get-home-dir'),
+  checkTargetExists: (items) => ipcRenderer.invoke('check-target-exists', items),
+  getTransferHistory: (filter) => ipcRenderer.invoke('get-transfer-history', filter),
+  exportHistory: () => ipcRenderer.invoke('export-history'),
 
   onTransferProgress: (callback) => {
     ipcRenderer.on('transfer-progress', (event, data) => callback(data));

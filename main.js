@@ -92,6 +92,32 @@ ipcMain.handle('list-local', async (event, localPath) => {
   }
 });
 
+ipcMain.handle('check-target-exists', async (event, items) => {
+  const conflicts = [];
+  for (const item of items) {
+    if (item.isDir || item.operation) continue;
+    try {
+      if (item.direction === 'download') {
+        await fs.promises.access(item.targetPath, fs.constants.F_OK);
+        conflicts.push(item);
+      } else if (item.direction === 'upload' && item.connectionId) {
+        const conn = connectionManager.connections ? connectionManager.connections.get(item.connectionId) : null;
+        if (conn) {
+          try {
+            await connectionManager.listDirectory(item.connectionId, path.posix.dirname(item.targetPath));
+            const dirFiles = await connectionManager.listDirectory(item.connectionId, path.posix.dirname(item.targetPath));
+            const fileName = item.targetPath.split('/').pop();
+            if (dirFiles.some(f => f.name === fileName && !f.isDirectory)) {
+              conflicts.push(item);
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+  return { success: true, data: conflicts };
+});
+
 ipcMain.handle('create-remote-dir', async (event, connectionId, remotePath) => {
   try {
     sendAppLog('info', `Creating remote directory: ${remotePath}`);
@@ -171,12 +197,22 @@ ipcMain.handle('start-batch-transfer', async (event, items) => {
 });
 
 async function expandFolderTransfer(item) {
-  const { direction, sourcePath, targetPath, connectionId } = item;
+  const { direction, sourcePath, targetPath, connectionId, conflictAction } = item;
   const results = [];
   const dirTasks = [];
   const fileTasks = [];
 
   if (direction === 'upload') {
+    dirTasks.push({
+      operation: 'mkdir-remote',
+      direction: 'upload',
+      sourcePath,
+      targetPath,
+      connectionId,
+      fileSize: 0,
+      isDir: true
+    });
+
     const localFiles = await walkLocalDir(sourcePath);
 
     for (const f of localFiles) {
@@ -192,7 +228,8 @@ async function expandFolderTransfer(item) {
           targetPath: remoteTarget,
           connectionId,
           fileSize: 0,
-          isDir: true
+          isDir: true,
+          conflictAction
         });
       } else {
         const relPath = f.relativePath;
@@ -205,11 +242,22 @@ async function expandFolderTransfer(item) {
           targetPath: remoteTarget,
           connectionId,
           fileSize: f.size,
-          isDir: false
+          isDir: false,
+          conflictAction
         });
       }
     }
   } else {
+    dirTasks.push({
+      operation: 'mkdir-local',
+      direction: 'download',
+      sourcePath,
+      targetPath,
+      connectionId,
+      fileSize: 0,
+      isDir: true
+    });
+
     const remoteFiles = await connectionManager.listDirectoryRecursive(connectionId, sourcePath);
 
     for (const f of remoteFiles) {
@@ -223,7 +271,8 @@ async function expandFolderTransfer(item) {
           targetPath: localTarget,
           connectionId,
           fileSize: 0,
-          isDir: true
+          isDir: true,
+          conflictAction
         });
       } else {
         const relPath = f.relativePath;
@@ -234,7 +283,8 @@ async function expandFolderTransfer(item) {
           targetPath: localTarget,
           connectionId,
           fileSize: f.size,
-          isDir: false
+          isDir: false,
+          conflictAction
         });
       }
     }
@@ -280,13 +330,54 @@ ipcMain.handle('set-concurrency', (event, max) => {
   return { success: true };
 });
 
+ipcMain.handle('get-transfer-history', (event, filter) => {
+  return transferEngine.getHistoryFiltered(filter);
+});
+
+ipcMain.handle('export-history', async (event) => {
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Export Transfer History',
+    defaultPath: 'transfer-history.json',
+    filters: [{ name: 'JSON', extensions: ['json'] }, { name: 'All', extensions: ['*'] }]
+  });
+
+  if (result.canceled) return { success: false };
+
+  try {
+    const history = transferEngine.getHistory();
+    const exportData = history.map(h => ({
+      id: h.id,
+      direction: h.config.direction,
+      operation: h.config.operation || null,
+      source: h.config.sourcePath,
+      target: h.config.targetPath,
+      status: h.status,
+      totalBytes: h.totalBytes,
+      bytesTransferred: h.bytesTransferred,
+      error: h.error,
+      retryCount: h.retryCount,
+      isResume: h.isResume,
+      conflictAction: h.conflictAction,
+      startTime: h.startTime ? new Date(h.startTime).toISOString() : null,
+      endTime: h.endTime ? new Date(h.endTime).toISOString() : null,
+      durationSeconds: h.startTime && h.endTime ? ((h.endTime - h.startTime) / 1000).toFixed(1) : null
+    }));
+
+    await fs.promises.writeFile(result.filePath, JSON.stringify(exportData, null, 2), 'utf-8');
+    sendAppLog('info', `History exported to ${result.filePath}`);
+    return { success: true, path: result.filePath };
+  } catch (err) {
+    sendAppLog('error', `Export failed: ${err.message}`);
+    return { success: false, error: err.message };
+  }
+});
+
 ipcMain.handle('compare-directories', async (event, connectionId, remotePath, localPath) => {
   try {
     sendAppLog('info', `Comparing directories: local ${localPath} <-> remote ${remotePath}`);
     const localFiles = await listLocalDirectory(localPath);
     const remoteFiles = await connectionManager.listDirectory(connectionId, remotePath);
     const comparison = compareFileLists(localFiles, remoteFiles);
-    const totalDiffs = comparison.onlyLocal.length + comparison.onlyRemote.length + comparison.different.length;
     sendAppLog('info', `Comparison complete: ${comparison.onlyLocal.length} only local, ${comparison.onlyRemote.length} only remote, ${comparison.different.length} different`);
     return { success: true, data: comparison };
   } catch (err) {
@@ -375,7 +466,17 @@ async function walkLocalDir(dirPath) {
   const basePath = dirPath;
 
   async function walk(currentPath, relativePrefix) {
-    const entries = await fs.promises.readdir(currentPath, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await fs.promises.readdir(currentPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    if (entries.length === 0) {
+      return;
+    }
+
     for (const entry of entries) {
       const fullPath = path.join(currentPath, entry.name);
       const relPath = relativePrefix ? path.join(relativePrefix, entry.name) : entry.name;
@@ -388,7 +489,8 @@ async function walkLocalDir(dirPath) {
             relativePath: relPath,
             isDirectory: true,
             size: 0,
-            modifiedTime: stat.mtime.toISOString()
+            modifiedTime: stat.mtime.toISOString(),
+            isEmpty: false
           });
           await walk(fullPath, relPath);
         } else {
