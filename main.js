@@ -82,9 +82,12 @@ ipcMain.handle('list-remote', async (event, connectionId, remotePath) => {
 
 ipcMain.handle('list-local', async (event, localPath) => {
   try {
+    sendAppLog('info', `Listing local directory: ${localPath}`);
     const files = await listLocalDirectory(localPath);
+    sendAppLog('info', `Listed ${files.length} items in ${localPath}`);
     return { success: true, data: files };
   } catch (err) {
+    sendAppLog('error', `Failed to list ${localPath}: ${err.message}`);
     return { success: false, error: err.message };
   }
 });
@@ -138,6 +141,7 @@ ipcMain.handle('start-batch-transfer', async (event, items) => {
   try {
     const taskIds = [];
     let totalFiles = 0;
+    let totalDirs = 0;
 
     for (const item of items) {
       if (item.isDir) {
@@ -145,7 +149,11 @@ ipcMain.handle('start-batch-transfer', async (event, items) => {
         for (const fileTask of expanded) {
           const taskId = transferEngine.addTask(fileTask, connectionManager);
           taskIds.push(taskId);
-          totalFiles++;
+          if (fileTask.operation && fileTask.operation.startsWith('mkdir')) {
+            totalDirs++;
+          } else {
+            totalFiles++;
+          }
         }
       } else {
         const taskId = transferEngine.addTask(item, connectionManager);
@@ -154,8 +162,8 @@ ipcMain.handle('start-batch-transfer', async (event, items) => {
       }
     }
 
-    sendAppLog('info', `Batch transfer started: ${totalFiles} files queued`);
-    return { success: true, data: taskIds, count: totalFiles };
+    sendAppLog('info', `Batch transfer started: ${totalDirs} directories, ${totalFiles} files queued`);
+    return { success: true, data: taskIds, count: totalFiles + totalDirs, fileCount: totalFiles, dirCount: totalDirs };
   } catch (err) {
     sendAppLog('error', `Batch transfer failed to start: ${err.message}`);
     return { success: false, error: err.message };
@@ -165,41 +173,75 @@ ipcMain.handle('start-batch-transfer', async (event, items) => {
 async function expandFolderTransfer(item) {
   const { direction, sourcePath, targetPath, connectionId } = item;
   const results = [];
+  const dirTasks = [];
+  const fileTasks = [];
 
   if (direction === 'upload') {
     const localFiles = await walkLocalDir(sourcePath);
+
     for (const f of localFiles) {
-      if (f.isDirectory) continue;
-      const relPath = f.relativePath;
-      const remoteTarget = targetPath === '/'
-        ? '/' + relPath.replace(/\\/g, '/')
-        : targetPath + '/' + relPath.replace(/\\/g, '/');
-      results.push({
-        direction: 'upload',
-        sourcePath: f.path,
-        targetPath: remoteTarget,
-        connectionId,
-        fileSize: f.size,
-        isDir: false
-      });
+      if (f.isDirectory) {
+        const relPath = f.relativePath;
+        const remoteTarget = targetPath === '/'
+          ? '/' + relPath.replace(/\\/g, '/')
+          : targetPath + '/' + relPath.replace(/\\/g, '/');
+        dirTasks.push({
+          operation: 'mkdir-remote',
+          direction: 'upload',
+          sourcePath: f.path,
+          targetPath: remoteTarget,
+          connectionId,
+          fileSize: 0,
+          isDir: true
+        });
+      } else {
+        const relPath = f.relativePath;
+        const remoteTarget = targetPath === '/'
+          ? '/' + relPath.replace(/\\/g, '/')
+          : targetPath + '/' + relPath.replace(/\\/g, '/');
+        fileTasks.push({
+          direction: 'upload',
+          sourcePath: f.path,
+          targetPath: remoteTarget,
+          connectionId,
+          fileSize: f.size,
+          isDir: false
+        });
+      }
     }
   } else {
     const remoteFiles = await connectionManager.listDirectoryRecursive(connectionId, sourcePath);
+
     for (const f of remoteFiles) {
-      if (f.isDirectory) continue;
-      const relPath = f.relativePath;
-      const localTarget = path.join(targetPath, relPath);
-      results.push({
-        direction: 'download',
-        sourcePath: f.path,
-        targetPath: localTarget,
-        connectionId,
-        fileSize: f.size,
-        isDir: false
-      });
+      if (f.isDirectory) {
+        const relPath = f.relativePath;
+        const localTarget = path.join(targetPath, relPath);
+        dirTasks.push({
+          operation: 'mkdir-local',
+          direction: 'download',
+          sourcePath: f.path,
+          targetPath: localTarget,
+          connectionId,
+          fileSize: 0,
+          isDir: true
+        });
+      } else {
+        const relPath = f.relativePath;
+        const localTarget = path.join(targetPath, relPath);
+        fileTasks.push({
+          direction: 'download',
+          sourcePath: f.path,
+          targetPath: localTarget,
+          connectionId,
+          fileSize: f.size,
+          isDir: false
+        });
+      }
     }
   }
 
+  for (const t of dirTasks) results.push(t);
+  for (const t of fileTasks) results.push(t);
   return results;
 }
 

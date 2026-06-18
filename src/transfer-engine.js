@@ -34,7 +34,15 @@ class TransferEngine extends EventEmitter {
 
     this.tasks.set(id, task);
     this.queue.push(id);
-    this._log(id, 'info', `Task queued: ${taskConfig.direction} ${taskConfig.sourcePath} -> ${taskConfig.targetPath}`);
+
+    if (taskConfig.operation === 'mkdir-remote') {
+      this._log(id, 'info', `Task queued: create remote directory ${taskConfig.targetPath}`);
+    } else if (taskConfig.operation === 'mkdir-local') {
+      this._log(id, 'info', `Task queued: create local directory ${taskConfig.targetPath}`);
+    } else {
+      this._log(id, 'info', `Task queued: ${taskConfig.direction} ${taskConfig.sourcePath} -> ${taskConfig.targetPath}`);
+    }
+
     this._processQueue(connectionManager);
     return id;
   }
@@ -122,7 +130,8 @@ class TransferEngine extends EventEmitter {
       speed: task.speed,
       eta: task.eta,
       error: task.error,
-      retryCount: task.retryCount
+      retryCount: task.retryCount,
+      operation: task.config.operation
     };
   }
 
@@ -145,21 +154,29 @@ class TransferEngine extends EventEmitter {
 
   async _executeTask(task, connectionManager) {
     try {
-      const { direction, sourcePath, targetPath, connectionId, fileSize } = task.config;
+      const { direction, sourcePath, targetPath, connectionId, fileSize, operation } = task.config;
       task.totalBytes = fileSize || 0;
 
-      this._log(task.id, 'info', `Starting ${direction}: ${sourcePath} -> ${targetPath}`);
-
-      if (direction === 'upload') {
-        this._log(task.id, 'info', `Step 1/2: preparing local file ${sourcePath}`);
+      if (operation === 'mkdir-remote') {
+        this._log(task.id, 'info', `Step 1/1: creating remote directory ${targetPath}`);
+        await this._mkdirRemote(task, connectionManager);
+      } else if (operation === 'mkdir-local') {
+        this._log(task.id, 'info', `Step 1/1: creating local directory ${targetPath}`);
+        await this._mkdirLocal(task);
+      } else if (direction === 'upload') {
+        this._log(task.id, 'info', `Step 1/3: preparing local file ${sourcePath}`);
         const stat = await fs.promises.stat(sourcePath);
         task.totalBytes = stat.size;
-        this._log(task.id, 'info', `Step 2/2: uploading ${formatSize(stat.size)}`);
+        this._log(task.id, 'info', `Step 2/3: ensuring target directory exists`);
+        await this._ensureTargetDir(task, connectionManager);
+        this._log(task.id, 'info', `Step 3/3: uploading ${formatSize(stat.size)}`);
         await this._upload(task, connectionManager);
       } else {
-        this._log(task.id, 'info', `Step 1/2: connecting to remote ${sourcePath}`);
+        this._log(task.id, 'info', `Step 1/3: checking remote file ${sourcePath}`);
+        this._log(task.id, 'info', `Step 2/3: ensuring local directory exists`);
+        await this._ensureLocalDir(task);
+        this._log(task.id, 'info', `Step 3/3: downloading from remote`);
         await this._download(task, connectionManager);
-        this._log(task.id, 'info', `Step 2/2: downloaded to ${targetPath}`);
       }
 
       if (task.status === 'cancelled') return;
@@ -167,20 +184,57 @@ class TransferEngine extends EventEmitter {
       task.status = 'completed';
       task.progress = 100;
       task.bytesTransferred = task.totalBytes;
-      this._log(task.id, 'info', `Transfer complete: ${sourcePath} -> ${targetPath} (${formatSize(task.totalBytes)})`);
+      if (operation && operation.startsWith('mkdir')) {
+        this._log(task.id, 'info', `Directory created: ${targetPath}`);
+      } else {
+        this._log(task.id, 'info', `Transfer complete: ${sourcePath} -> ${targetPath} (${formatSize(task.totalBytes)})`);
+      }
       this.emit('task-complete', this._getTaskInfo(task.id));
       this.emit('progress', this._getTaskInfo(task.id));
     } catch (err) {
       if (task.status === 'cancelled') return;
       task.status = 'failed';
       task.error = err.message;
-      this._log(task.id, 'error', `Transfer failed at step: ${err.message}`);
+      const opName = task.config.operation || task.config.direction;
+      this._log(task.id, 'error', `${opName} failed: ${err.message}`);
       this.emit('task-error', this._getTaskInfo(task.id));
       this.emit('progress', this._getTaskInfo(task.id));
     } finally {
       this.activeCount--;
       this._processQueue(connectionManager);
     }
+  }
+
+  async _mkdirRemote(task, connectionManager) {
+    const { targetPath, connectionId } = task.config;
+    await connectionManager.createDir(connectionId, targetPath);
+    task.bytesTransferred = 1;
+    task.totalBytes = 1;
+    task.progress = 100;
+    this._updateProgress(task);
+  }
+
+  async _mkdirLocal(task) {
+    const { targetPath } = task.config;
+    await fs.promises.mkdir(targetPath, { recursive: true });
+    task.bytesTransferred = 1;
+    task.totalBytes = 1;
+    task.progress = 100;
+    this._updateProgress(task);
+  }
+
+  async _ensureTargetDir(task, connectionManager) {
+    const { targetPath, connectionId } = task.config;
+    const connType = connectionManager.getConnectionType(connectionId);
+    const targetDir = this._ftpDirname(targetPath);
+    if (targetDir) {
+      await connectionManager.createDir(connectionId, targetDir);
+    }
+  }
+
+  async _ensureLocalDir(task) {
+    const { targetPath } = task.config;
+    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
   }
 
   async _upload(task, connectionManager) {
@@ -191,10 +245,6 @@ class TransferEngine extends EventEmitter {
 
     if (connType === 'ftp' || connType === 'ftps') {
       const client = connectionManager.getFtpClient(connectionId);
-      const targetDir = this._ftpDirname(targetPath);
-      if (targetDir) {
-        await client.ensureDir(targetDir);
-      }
 
       await new Promise((resolve, reject) => {
         const readStream = fs.createReadStream(sourcePath);
@@ -221,8 +271,6 @@ class TransferEngine extends EventEmitter {
       });
     } else if (connType === 'sftp') {
       const { sftp } = connectionManager.getSftpClient(connectionId);
-      const targetDir = path.dirname(targetPath).replace(/\\/g, '/');
-      await connectionManager.createDir(connectionId, targetDir);
 
       await new Promise((resolve, reject) => {
         const readStream = fs.createReadStream(sourcePath);
@@ -245,8 +293,6 @@ class TransferEngine extends EventEmitter {
   async _download(task, connectionManager) {
     const { sourcePath, targetPath, connectionId, fileSize } = task.config;
     const connType = connectionManager.getConnectionType(connectionId);
-
-    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
 
     if (connType === 'ftp' || connType === 'ftps') {
       const client = connectionManager.getFtpClient(connectionId);

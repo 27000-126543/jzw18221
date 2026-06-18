@@ -731,10 +731,34 @@
       const progressClass = t.status === 'completed' ? 'completed' :
                             t.status === 'failed' ? 'failed' :
                             t.status === 'paused' ? 'paused' : '';
-      const dirIcon = t.config.direction === 'upload' ? '⬆' : '⬇';
-      const sourceShort = t.config.sourcePath.split(/[\\/]/).pop() || t.config.sourcePath;
-      const targetShort = t.config.targetPath.split(/[\\/]/).pop() || t.config.targetPath;
+
+      let dirIcon, sourceShort, targetShort, progressText, speedText, etaText;
+
+      if (t.operation === 'mkdir-remote') {
+        dirIcon = '📁';
+        sourceShort = '[Create Dir]';
+        targetShort = t.config.targetPath.split('/').pop() || t.config.targetPath;
+        progressText = t.status === 'queued' ? '...' : 'OK';
+        speedText = '';
+        etaText = '';
+      } else if (t.operation === 'mkdir-local') {
+        dirIcon = '📁';
+        sourceShort = '[Create Dir]';
+        targetShort = t.config.targetPath.split(/[\\/]/).pop() || t.config.targetPath;
+        progressText = t.status === 'queued' ? '...' : 'OK';
+        speedText = '';
+        etaText = '';
+      } else {
+        dirIcon = t.config.direction === 'upload' ? '⬆' : '⬇';
+        sourceShort = t.config.sourcePath.split(/[\\/]/).pop() || t.config.sourcePath;
+        targetShort = t.config.targetPath.split(/[\\/]/).pop() || t.config.targetPath;
+        progressText = Math.round(t.progress || 0) + '%';
+        speedText = t.status === 'transferring' ? formatSpeed(t.speed) : '';
+        etaText = t.status === 'transferring' && t.eta > 0 ? formatEta(t.eta) : '';
+      }
+
       const progress = Math.round(t.progress || 0);
+      const showProgressBar = !t.operation || !t.operation.startsWith('mkdir');
 
       let actions = '';
       if (t.status === 'transferring') {
@@ -750,18 +774,23 @@
         actions = `<button class="btn-icon" data-action="cancel" data-id="${t.id}" title="Cancel">✕</button>`;
       }
 
+      const progressBarHtml = showProgressBar
+        ? `<div class="progress-bar">
+            <div class="progress-fill ${progressClass}" style="width:${progress}%"></div>
+            <span class="progress-text">${progressText}</span>
+          </div>`
+        : `<div class="progress-bar">
+            <div class="progress-fill ${progressClass}" style="width:${t.status === 'completed' ? 100 : 0}%"></div>
+            <span class="progress-text">${progressText}</span>
+          </div>`;
+
       return `<div class="transfer-item">
         <span class="col-direction">${dirIcon}</span>
         <span class="col-source" title="${escapeAttr(t.config.sourcePath)}">${escapeHtml(sourceShort)}</span>
         <span class="col-target" title="${escapeAttr(t.config.targetPath)}">${escapeHtml(targetShort)}</span>
-        <span class="col-progress">
-          <div class="progress-bar">
-            <div class="progress-fill ${progressClass}" style="width:${progress}%"></div>
-            <span class="progress-text">${progress}%</span>
-          </div>
-        </span>
-        <span class="col-speed">${t.status === 'transferring' ? formatSpeed(t.speed) : ''}</span>
-        <span class="col-eta">${t.status === 'transferring' && t.eta > 0 ? formatEta(t.eta) : ''}</span>
+        <span class="col-progress">${progressBarHtml}</span>
+        <span class="col-speed">${speedText}</span>
+        <span class="col-eta">${etaText}</span>
         <span class="col-status"><span class="status-badge status-${t.status}">${t.status}</span></span>
         <span class="col-actions"><div class="transfer-actions">${actions}</div></span>
       </div>`;
