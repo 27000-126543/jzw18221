@@ -203,7 +203,12 @@
     });
 
     api.onTransferLog((data) => {
-      state.logs.push(data);
+      state.logs.push({ ...data, type: 'transfer' });
+      renderLog();
+    });
+
+    api.onAppLog((data) => {
+      state.logs.push({ ...data, type: 'app' });
       renderLog();
     });
   }
@@ -407,6 +412,7 @@
 
   async function uploadFiles(names) {
     if (!state.connected) return;
+    const items = [];
     for (const name of names) {
       const file = state.localFiles.find(f => f.name === name);
       if (!file) continue;
@@ -416,7 +422,7 @@
         ? `/${file.name}`
         : `${state.remotePath}/${file.name}`;
 
-      await api.startTransfer({
+      items.push({
         direction: 'upload',
         sourcePath,
         targetPath,
@@ -425,10 +431,15 @@
         isDir: file.isDirectory
       });
     }
+
+    if (items.length > 0) {
+      await api.startBatchTransfer(items);
+    }
   }
 
   async function downloadFiles(names) {
     if (!state.connected) return;
+    const items = [];
     for (const name of names) {
       const file = state.remoteFiles.find(f => f.name === name);
       if (!file) continue;
@@ -436,7 +447,7 @@
       const sourcePath = file.path;
       const targetPath = state.localPath.replace(/\//g, '\\') + '\\' + file.name;
 
-      await api.startTransfer({
+      items.push({
         direction: 'download',
         sourcePath,
         targetPath,
@@ -444,6 +455,10 @@
         fileSize: file.size,
         isDir: file.isDirectory
       });
+    }
+
+    if (items.length > 0) {
+      await api.startBatchTransfer(items);
     }
   }
 
@@ -545,12 +560,13 @@
     if (!result.success) return;
 
     const comparison = result.data;
+    const items = [];
 
     for (const f of comparison.onlyLocal) {
       if (f.isDirectory) continue;
       const sourcePath = f.path;
       const targetPath = state.remotePath === '/' ? `/${f.name}` : `${state.remotePath}/${f.name}`;
-      await api.startTransfer({
+      items.push({
         direction: 'upload',
         sourcePath,
         targetPath,
@@ -564,7 +580,7 @@
       if (f.isDirectory) continue;
       const sourcePath = f.path;
       const targetPath = state.localPath.replace(/\//g, '\\') + '\\' + f.name;
-      await api.startTransfer({
+      items.push({
         direction: 'download',
         sourcePath,
         targetPath,
@@ -578,7 +594,7 @@
       if (item.status === 'local-newer' && !item.local.isDirectory) {
         const sourcePath = item.local.path;
         const targetPath = state.remotePath === '/' ? `/${item.local.name}` : `${state.remotePath}/${item.local.name}`;
-        await api.startTransfer({
+        items.push({
           direction: 'upload',
           sourcePath,
           targetPath,
@@ -589,7 +605,7 @@
       } else if (item.status === 'remote-newer' && !item.remote.isDirectory) {
         const sourcePath = item.remote.path;
         const targetPath = state.localPath.replace(/\//g, '\\') + '\\' + item.remote.name;
-        await api.startTransfer({
+        items.push({
           direction: 'download',
           sourcePath,
           targetPath,
@@ -598,6 +614,10 @@
           isDir: false
         });
       }
+    }
+
+    if (items.length > 0) {
+      await api.startBatchTransfer(items);
     }
   }
 
@@ -761,14 +781,15 @@
 
   function renderLog() {
     const container = $('#log-list');
-    const last100 = state.logs.slice(-100);
-    container.innerHTML = last100.map(log => {
+    const last200 = state.logs.slice(-200);
+    container.innerHTML = last200.map(log => {
       const time = new Date(log.timestamp).toLocaleTimeString();
       const levelClass = `log-level-${log.level}`;
+      const typeIcon = log.type === 'app' ? '📌' : '📦';
       return `<div class="log-entry">
         <span class="log-time">${time}</span>
         <span class="log-level ${levelClass}">[${log.level.toUpperCase()}]</span>
-        <span class="log-message">${escapeHtml(log.message)}</span>
+        <span class="log-message">${typeIcon} ${escapeHtml(log.message)}</span>
       </div>`;
     }).join('');
     container.scrollTop = container.scrollHeight;

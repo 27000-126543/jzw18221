@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('api', {
   deleteRemote: (connectionId, remotePath, isDir) => ipcRenderer.invoke('delete-remote', connectionId, remotePath, isDir),
   renameRemote: (connectionId, oldPath, newPath) => ipcRenderer.invoke('rename-remote', connectionId, oldPath, newPath),
   startTransfer: (taskConfig) => ipcRenderer.invoke('start-transfer', taskConfig),
+  startBatchTransfer: (items) => ipcRenderer.invoke('start-batch-transfer', items),
   pauseTransfer: (taskId) => ipcRenderer.invoke('pause-transfer', taskId),
   resumeTransfer: (taskId) => ipcRenderer.invoke('resume-transfer', taskId),
   cancelTransfer: (taskId) => ipcRenderer.invoke('cancel-transfer', taskId),
@@ -33,5 +34,8 @@ contextBridge.exposeInMainWorld('api', {
   },
   onTransferLog: (callback) => {
     ipcRenderer.on('transfer-log', (event, data) => callback(data));
+  },
+  onAppLog: (callback) => {
+    ipcRenderer.on('app-log', (event, data) => callback(data));
   }
 });

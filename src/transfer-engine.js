@@ -1,4 +1,5 @@
 const { EventEmitter } = require('events');
+const { PassThrough } = require('stream');
 const fs = require('fs');
 const path = require('path');
 
@@ -147,10 +148,18 @@ class TransferEngine extends EventEmitter {
       const { direction, sourcePath, targetPath, connectionId, fileSize } = task.config;
       task.totalBytes = fileSize || 0;
 
+      this._log(task.id, 'info', `Starting ${direction}: ${sourcePath} -> ${targetPath}`);
+
       if (direction === 'upload') {
+        this._log(task.id, 'info', `Step 1/2: preparing local file ${sourcePath}`);
+        const stat = await fs.promises.stat(sourcePath);
+        task.totalBytes = stat.size;
+        this._log(task.id, 'info', `Step 2/2: uploading ${formatSize(stat.size)}`);
         await this._upload(task, connectionManager);
       } else {
+        this._log(task.id, 'info', `Step 1/2: connecting to remote ${sourcePath}`);
         await this._download(task, connectionManager);
+        this._log(task.id, 'info', `Step 2/2: downloaded to ${targetPath}`);
       }
 
       if (task.status === 'cancelled') return;
@@ -158,14 +167,14 @@ class TransferEngine extends EventEmitter {
       task.status = 'completed';
       task.progress = 100;
       task.bytesTransferred = task.totalBytes;
-      this._log(task.id, 'info', `Transfer complete: ${sourcePath} -> ${targetPath}`);
+      this._log(task.id, 'info', `Transfer complete: ${sourcePath} -> ${targetPath} (${formatSize(task.totalBytes)})`);
       this.emit('task-complete', this._getTaskInfo(task.id));
       this.emit('progress', this._getTaskInfo(task.id));
     } catch (err) {
       if (task.status === 'cancelled') return;
       task.status = 'failed';
       task.error = err.message;
-      this._log(task.id, 'error', `Transfer failed: ${err.message}`);
+      this._log(task.id, 'error', `Transfer failed at step: ${err.message}`);
       this.emit('task-error', this._getTaskInfo(task.id));
       this.emit('progress', this._getTaskInfo(task.id));
     } finally {
@@ -182,11 +191,39 @@ class TransferEngine extends EventEmitter {
 
     if (connType === 'ftp' || connType === 'ftps') {
       const client = connectionManager.getFtpClient(connectionId);
-      await client.uploadFrom(sourcePath, targetPath);
-      task.bytesTransferred = task.totalBytes;
-      task.progress = 100;
+      const targetDir = this._ftpDirname(targetPath);
+      if (targetDir) {
+        await client.ensureDir(targetDir);
+      }
+
+      await new Promise((resolve, reject) => {
+        const readStream = fs.createReadStream(sourcePath);
+        const progressStream = new PassThrough();
+
+        progressStream.on('data', (chunk) => {
+          task.bytesTransferred += chunk.length;
+          this._updateProgress(task);
+        });
+
+        readStream.on('error', reject);
+        progressStream.on('error', reject);
+
+        readStream.pipe(progressStream);
+
+        client.uploadFrom(progressStream, targetPath)
+          .then(() => {
+            task.bytesTransferred = task.totalBytes;
+            task.progress = 100;
+            this._updateProgress(task);
+            resolve();
+          })
+          .catch(reject);
+      });
     } else if (connType === 'sftp') {
       const { sftp } = connectionManager.getSftpClient(connectionId);
+      const targetDir = path.dirname(targetPath).replace(/\\/g, '/');
+      await connectionManager.createDir(connectionId, targetDir);
+
       await new Promise((resolve, reject) => {
         const readStream = fs.createReadStream(sourcePath);
         const writeStream = sftp.createWriteStream(targetPath);
@@ -206,20 +243,49 @@ class TransferEngine extends EventEmitter {
   }
 
   async _download(task, connectionManager) {
-    const { sourcePath, targetPath, connectionId } = task.config;
+    const { sourcePath, targetPath, connectionId, fileSize } = task.config;
     const connType = connectionManager.getConnectionType(connectionId);
 
     await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
 
     if (connType === 'ftp' || connType === 'ftps') {
       const client = connectionManager.getFtpClient(connectionId);
-      await client.downloadTo(targetPath, sourcePath);
-      const stat = await fs.promises.stat(targetPath);
-      task.bytesTransferred = stat.size;
-      task.totalBytes = stat.size;
-      task.progress = 100;
+      task.totalBytes = fileSize || 0;
+
+      await new Promise((resolve, reject) => {
+        const progressStream = new PassThrough();
+        const writeStream = fs.createWriteStream(targetPath);
+
+        progressStream.on('data', (chunk) => {
+          task.bytesTransferred += chunk.length;
+          this._updateProgress(task);
+        });
+
+        progressStream.on('error', reject);
+        writeStream.on('error', reject);
+        writeStream.on('close', () => {
+          if (task.totalBytes === 0) {
+            fs.promises.stat(targetPath).then(stat => {
+              task.totalBytes = stat.size;
+              task.bytesTransferred = stat.size;
+              task.progress = 100;
+            }).catch(() => {}).finally(() => resolve());
+          } else {
+            task.bytesTransferred = task.totalBytes;
+            task.progress = 100;
+            this._updateProgress(task);
+            resolve();
+          }
+        });
+
+        progressStream.pipe(writeStream);
+
+        client.downloadTo(progressStream, sourcePath)
+          .catch(reject);
+      });
     } else if (connType === 'sftp') {
       const { sftp } = connectionManager.getSftpClient(connectionId);
+      task.totalBytes = fileSize || 0;
       await new Promise((resolve, reject) => {
         const readStream = sftp.createReadStream(sourcePath);
         const writeStream = fs.createWriteStream(targetPath);
@@ -236,6 +302,13 @@ class TransferEngine extends EventEmitter {
         readStream.pipe(writeStream);
       });
     }
+  }
+
+  _ftpDirname(ftpPath) {
+    if (!ftpPath || ftpPath === '/') return '';
+    const parts = ftpPath.split('/').filter(Boolean);
+    parts.pop();
+    return '/' + parts.join('/');
   }
 
   _updateProgress(task) {
@@ -268,6 +341,18 @@ class TransferEngine extends EventEmitter {
       timestamp: new Date().toISOString()
     });
   }
+}
+
+function formatSize(bytes) {
+  if (!bytes || bytes === 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let size = bytes;
+  while (size >= 1024 && i < units.length - 1) {
+    size /= 1024;
+    i++;
+  }
+  return size.toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
 }
 
 module.exports = TransferEngine;

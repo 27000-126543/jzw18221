@@ -134,12 +134,57 @@ class ConnectionManager {
     if (conn.type === 'ftp' || conn.type === 'ftps') {
       await conn.client.ensureDir(remotePath);
     } else if (conn.type === 'sftp') {
-      return new Promise((resolve, reject) => {
-        conn.client.sftp.mkdir(remotePath, err => {
-          if (err) reject(err);
-          else resolve();
+      return this._sftpEnsureDir(conn.client.sftp, remotePath);
+    }
+  }
+
+  async _sftpEnsureDir(sftp, dirPath) {
+    const parts = dirPath.split('/').filter(Boolean);
+    let current = '';
+    for (const part of parts) {
+      current += '/' + part;
+      try {
+        await new Promise((resolve, reject) => {
+          sftp.stat(current, (err) => {
+            if (err) {
+              if (err.code === 2 || err.code === 'ENOENT') {
+                sftp.mkdir(current, (mkdirErr) => {
+                  if (mkdirErr && mkdirErr.code !== 4) reject(mkdirErr);
+                  else resolve();
+                });
+              } else {
+                reject(err);
+              }
+            } else {
+              resolve();
+            }
+          });
         });
+      } catch (err) {
+        if (err.code !== 4) throw err;
+      }
+    }
+  }
+
+  async listDirectoryRecursive(connectionId, remotePath) {
+    const result = [];
+    await this._listRemoteRecursiveInternal(connectionId, remotePath, remotePath, result);
+    return result;
+  }
+
+  async _listRemoteRecursiveInternal(connectionId, basePath, currentPath, result) {
+    const files = await this.listDirectory(connectionId, currentPath);
+    for (const file of files) {
+      const relativePath = basePath === '/'
+        ? file.path.substring(1)
+        : file.path.substring(basePath.length + 1);
+      result.push({
+        ...file,
+        relativePath: relativePath || file.name
       });
+      if (file.isDirectory) {
+        await this._listRemoteRecursiveInternal(connectionId, basePath, file.path, result);
+      }
     }
   }
 
